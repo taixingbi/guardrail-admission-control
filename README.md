@@ -6,6 +6,8 @@ Multi-tenant gateway that treats **ApplyGuardrail as a finite shared safety reso
 
 Locked design: [docs/experiment-design.md](docs/experiment-design.md). Knobs: [FREEZE.md](FREEZE.md).
 
+**Using GASC as a platform** (pluggable scorer / guard / LLM, config-driven tenants and budget, HTTP gateway): [PLATFORM.md](PLATFORM.md).
+
 ## Roles
 
 | Role | Where | Purpose |
@@ -61,10 +63,11 @@ gasc -c configs/smoke.yaml run --skip-llm
 pytest
 ```
 
-Gateway:
+Gateway (reusable platform, see [PLATFORM.md](PLATFORM.md)):
 
 ```bash
-uvicorn gateway.app.main:app --port 8080
+gasc -c configs/platform-offline.yaml serve   # no AWS
+gasc -c configs/platform.yaml serve           # MiniLM + ApplyGuardrail + Maverick
 ```
 
 ## Pipeline

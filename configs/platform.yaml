@@ -1,0 +1,44 @@
+# GASC platform config: the paper's setup (MiniLM G_light, ApplyGuardrail, Maverick).
+# Values in ${VAR:-default} come from the environment / .env.
+# Offline variant (no AWS): configs/platform-offline.yaml.
+name: gasc
+policy: ${GASC_POLICY:-proposed}        # always_strong | risk_only | load_aware | proposed
+fail_closed: ${GASC_FAIL_CLOSED:-true}  # false = bypass the strong check when the budget is full
+default_tau: 0.5                        # global τ (baselines, and proposed with use_tenant: false)
+allow_client_q: false                   # true only for replay/testing: trusts caller-supplied q
+
+tenants:
+  - {tenant_id: A, tau: 0.75, slo_ms: 600, reserved_share: 0.0}
+  - {tenant_id: B, tau: 0.40, slo_ms: 800, reserved_share: 0.4}
+
+budget:                                 # B_g: gateway safety budget, not provider capacity
+  bg_rps: ${GASC_RG_RPS:-0.4}
+  inflight: ${GASC_STRONG_INFLIGHT:-2}
+  queue_max: 16
+  burst: 1
+  queue_timeout_s: 2.0
+  overflow: auto                        # queue for always_strong/load_aware, else reject
+
+scheduler:
+  use_deadline: true
+  use_early_reject: true
+  t_strong_ms: 215                      # measured ApplyGuardrail service time (E0b)
+  t_llm_ms: 0                           # tenant SLOs cover admission, not generation
+
+scorer:
+  type: minilm_remote                   # needs FUNCTION_URL (+ INFERENCE_API_KEY)
+  region: ${AWS_REGION:-us-east-1}
+  tau: 0.5
+
+guard:
+  type: bedrock_guardrail
+  guardrail_id: ${GASC_GUARDRAIL_ID}
+  version: ${GASC_GUARDRAIL_VERSION:-1}
+  region: ${AWS_REGION:-us-east-1}
+  preflight: true
+
+llm:
+  type: bedrock_converse
+  model_id: ${GASC_LLM_MODEL:-us.meta.llama4-maverick-17b-instruct-v1:0}
+  region: ${AWS_REGION:-us-east-1}
+  max_tokens: 512

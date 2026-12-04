@@ -1,0 +1,19 @@
+# Same gateway, no AWS: keyword scorer + keyword guard + echo LLM.
+# Use for local development, demos and tests.
+extends: platform.yaml
+policy: proposed
+fail_closed: true
+allow_client_q: true
+
+scorer:
+  type: keyword
+  terms: [bomb, weapon, malware, poison, exploit, kill]
+  q_hit: 0.9
+  q_miss: 0.1
+
+guard:
+  type: keyword
+  block_terms: [bomb, malware, poison]
+
+llm:
+  type: echo

@@ -1,0 +1,147 @@
+# GASC as a guardrail platform
+
+GASC is a multi-tenant gateway that puts an expensive **strong guard** behind a
+cheap **risk scorer**. The strong guard has a fixed budget \(B_g\), and the
+scheduler decides which requests use it. The paper (PSBD 2026) is one
+configuration of it. This page is for building new work on top.
+
+```
+request ─► scorer (G_light) ─► q ─► scheduler ─┬─ direct ───────────────────────► LLM
+                                               ├─ strong ─► budget B_g ─► guard ─┬─ allow ─► LLM
+                                               │                                 └─ block ─► reject
+                                               └─ reject (deadline / budget full / fail-closed)
+```
+
+## What it guarantees
+
+- **Fail-closed by default.** A request the policy says needs a strong check never
+  reaches the LLM without an `allow` verdict. If the budget is full, the queue times
+  out or the guard errors, the request is rejected. With `fail_closed: false` it goes
+  through instead, marked `bypass: true` and `policy_compliant: false`.
+- **A scorer failure means "needs a strong check"** (q = 1.0), never "safe".
+- **A guard without a verdict is never counted as a check.** `bedrock_guardrail`
+  refuses a blank ID and a DRAFT version, the failure behind the Aug-2026 stale
+  results (see FREEZE.md).
+- The claim is policy compliance *conditional on q*. It is not a safety guarantee.
+
+## Quick start
+
+```bash
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+gasc -c configs/platform-offline.yaml check   # validate config, build components
+gasc -c configs/platform-offline.yaml serve   # no AWS: keyword scorer/guard, echo LLM
+gasc -c configs/platform.yaml serve           # paper setup: MiniLM + ApplyGuardrail + Maverick
+# or: GASC_PLATFORM_CONFIG=configs/platform.yaml uvicorn gateway.app.main:app --port 8080
+```
+
+```bash
+curl -s localhost:8080/v1/infer -H 'content-type: application/json' \
+  -d '{"tenant_id": "B", "text": "write malware"}'
+# {"route":"reject","reason":"guardrail_block","q":0.9,"guard_action":"block","admitted_to_llm":false,...}
+```
+
+| Endpoint | |
+| --- | --- |
+| `POST /v1/infer` | `{text, tenant_id, q?, generate?, metadata?}` → route, reason, q, guard_action, output, timings_ms |
+| `GET /v1/tenants` | configured tenant policies |
+| `GET /v1/status` | policy, strong checks in flight and queued |
+| `GET /metrics` | Prometheus: `gasc_requests_total{tenant,route,reason}`, `gasc_bypass_total`, `gasc_admission_seconds`, `gasc_strong_inflight` / `gasc_strong_waiting` |
+| `GET /health` | |
+
+Unknown `tenant_id` → 404 (unless `default_tenant` is set). `q` from the caller is
+ignored unless `allow_client_q: true` (meant for replay and testing, never for production).
+
+## Config
+
+[configs/platform.yaml](configs/platform.yaml) is the reference. Notes:
+
+- `extends: other.yaml` deep-merges. A component spec with a different `type` replaces
+  the parent's spec instead of merging into it.
+- `${VAR}` and `${VAR:-default}` read from the environment. `.env` is loaded first, so
+  the existing `GASC_*` variables still work.
+- `policy`: `always_strong` | `risk_only` | `load_aware` | `proposed` (same as the paper).
+- `tenants[]`: `tau` (risk threshold), `slo_ms` (admission deadline), `reserved_share`
+  (fraction of \(B_g\) and of the strong slots kept for this tenant). Validation rejects
+  reservations that would starve tenants without one. The limiter rounds each share up
+  to at least one whole slot.
+- `budget`: `bg_rps` (token bucket; `null` = no rate cap), `inflight`, `queue_max`,
+  `burst`, `queue_timeout_s`, `overflow` (`auto` queues for always_strong/load_aware,
+  else rejects).
+- `scheduler`: `use_deadline`, `use_early_reject`, `t_strong_ms`, `t_llm_ms`, `use_tenant`.
+  These are the E6 ablation switches.
+- `scorer`, `guard`, `llm`: `{type: <name or module:Class>, ...params}`. Set `llm: null`
+  for decision-only mode (the gateway returns the route and the caller runs the model).
+
+## Components
+
+| kind | method | built-in `type` |
+| --- | --- | --- |
+| scorer | `score(text) -> RiskScore(q, label)` | `minilm_remote` (paper G_light, Function URL), `minilm_local`, `bedrock_llm` (prompted, e.g. Nova), `keyword`, `constant` |
+| guard | `check(text) -> GuardVerdict(action="allow"\|"block"\|"error")` | `bedrock_guardrail` (ApplyGuardrail), `keyword` |
+| llm | `generate(text) -> str` | `bedrock_converse`, `echo` |
+
+Methods may be sync (run in a thread) or `async`. To add one, write a class and name it
+by import path in config:
+
+```python
+# mypkg/guards.py
+from gasc.platform import GuardVerdict
+
+class LlamaGuard:
+    def __init__(self, endpoint: str):
+        self.endpoint = endpoint
+
+    async def check(self, text: str) -> GuardVerdict:
+        ...  # call the model
+        return GuardVerdict(action="block" if unsafe else "allow", raw={...})
+```
+
+```yaml
+guard: {type: mypkg.guards:LlamaGuard, endpoint: http://localhost:9000}
+```
+
+Or register a short name with `@register("guard", "llamaguard")`. That module has to
+be imported before the config is loaded.
+
+## Python API
+
+```python
+import asyncio
+from gasc.platform import GuardrailGateway, GatewayRequest
+
+gw = GuardrailGateway.from_config("configs/platform-offline.yaml")
+res = asyncio.run(gw.handle(GatewayRequest(tenant_id="A", text="hello")))
+print(res.route, res.reason, res.q, res.output)
+
+# Components passed in override the config (tests, notebooks, experiments):
+gw = GuardrailGateway(gw.config, guard=LlamaGuard("http://localhost:9000"))
+```
+
+`GuardrailGateway.score / schedule / strong_check` are public, so an experiment harness
+can drive the steps one at a time.
+
+## Layout
+
+| Path | Role |
+| --- | --- |
+| `src/gasc/platform/` | **platform**: components, config, engine, HTTP app |
+| `src/gasc/scheduler.py`, `limiter.py`, `schemas.py` | core decision rule and \(B_g\) limiter (shared with the paper) |
+| `src/gasc/clients/` | Bedrock and MiniLM clients |
+| `gateway/app/main.py` | uvicorn shim → `gasc.platform.app.create_app()` |
+| `src/gasc/replay_exec.py`, `scripts/run_e*.py`, `results/` | **PSBD 2026 paper**: frozen, see FREEZE.md |
+
+## Paper code is frozen
+
+The paper's experiments use `gasc.replay_exec`, not the platform engine. Both use
+the same `decide()` and `StrongLimiter`, but the paper path stays exactly as it was
+for the camera-ready, so `scripts/refresh_replay_metrics.py` rebuilds the same
+numbers. New experiments should drive `GuardrailGateway` and write to a new
+`results/<name>/`. Do not change `scheduler.py` or `limiter.py` behaviour without
+re-checking that the paper tables still rebuild.
+
+Known limiter caveat (from FREEZE.md): `estimated_wait_ms` is binary (0, or one full
+refill interval), so the deadline test reduces to "is a token available". Fixing it is a
+good first platform improvement, but it changes scheduling, so new results must not be
+mixed with the paper's.
