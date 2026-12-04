@@ -17,7 +17,7 @@ budget:                                 # B_g: gateway safety budget, not provid
   queue_max: 16
   burst: 1
   queue_timeout_s: 2.0
-  overflow: auto                        # queue for always_strong/load_aware, else reject
+  overflow: auto                        # queue (queue_if_fits or always_strong/load_aware), else reject
   wait_model: refill                    # binary = paper's 0-or-full-interval estimate
 
 scheduler:
@@ -25,7 +25,7 @@ scheduler:
   use_early_reject: true
   t_strong_ms: 215                      # measured ApplyGuardrail service time (E0b)
   t_llm_ms: 0                           # tenant SLOs cover admission, not generation
-  queue_if_fits: false                  # true: proposed waits for B_g when the wait fits the SLO
+  queue_if_fits: true                   # proposed waits for B_g when the wait fits the SLO (false = paper)
 
 scorer:
   type: minilm_remote                   # needs FUNCTION_URL (+ INFERENCE_API_KEY)
