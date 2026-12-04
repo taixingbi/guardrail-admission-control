@@ -219,3 +219,40 @@ def test_http_infer_tenants_metrics():
     assert client.get("/v1/status").json()["policy"] == "proposed"
     metrics = client.get("/metrics").text
     assert 'gasc_requests_total{reason="guardrail_block",route="reject",tenant="A"} 1.0' in metrics
+
+
+def test_platform_deadline_uses_refill_estimate():
+    """load_aware queues for a token. With the shared pool at 0.95 the token is ~208 ms away:
+    refill admits (208 + 215 < 600 ms), binary rejects on a full 2.5 s interval."""
+    from gasc.limiter import StrongLimiter
+
+    class Clock:
+        t = 0.0
+
+        def __call__(self):
+            return self.t
+
+    out = {}
+    for model in ("refill", "binary"):
+        clock = Clock()
+        c = cfg(policy="load_aware", budget={"bg_rps": 0.4, "inflight": 4, "wait_model": model})
+        limiter = StrongLimiter(
+            inflight_limit=4, queue_max=16, reserved_share={"B": 0.4}, bg_rps=0.4,
+            overflow_mode="queue", wait_model=model, clock=clock,
+        )
+        gw = GuardrailGateway(c, limiter=limiter)
+        limiter.strong_available("B")
+
+        async def take():
+            assert (await limiter.acquire("A")).ok
+            await limiter.release("A")
+
+        asyncio.run(take())
+        clock.t += 0.95 / 0.24
+        out[model] = gw.schedule(0.9, gw.resolve_tenant("A"), elapsed_ms=0.0)
+    assert (out["refill"].route, out["refill"].reason) == ("strong", "strong_available")
+    assert (out["binary"].route, out["binary"].reason) == ("reject", "deadline")
+
+
+def test_platform_defaults_to_refill_wait_model():
+    assert GuardrailGateway(cfg()).limiter.wait_model == "refill"

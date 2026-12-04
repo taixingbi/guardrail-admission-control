@@ -18,6 +18,7 @@ budget:                                 # B_g: gateway safety budget, not provid
   burst: 1
   queue_timeout_s: 2.0
   overflow: auto                        # queue for always_strong/load_aware, else reject
+  wait_model: refill                    # binary = paper's 0-or-full-interval estimate
 
 scheduler:
   use_deadline: true

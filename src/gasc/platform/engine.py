@@ -97,6 +97,7 @@ class GuardrailGateway:
             overflow_mode=config.overflow_mode(),
             bg_rps=b.bg_rps,
             burst=b.burst,
+            wait_model=b.wait_model,
         )
 
     @classmethod
@@ -135,7 +136,7 @@ class GuardrailGateway:
                 use_deadline=s.use_deadline,
                 use_early_reject=s.use_early_reject,
                 strong_available=available,
-                est_strong_wait_ms=self.limiter.estimated_wait_ms(tenant.tenant_id),
+                est_strong_wait_ms=self.limiter.estimated_wait_ms(tenant.tenant_id, service_ms=s.t_strong_ms),
                 t_strong_ms=s.t_strong_ms,
                 t_llm_ms=s.t_llm_ms,
                 elapsed_ms=elapsed_ms,

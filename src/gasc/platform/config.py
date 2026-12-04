@@ -28,6 +28,9 @@ class BudgetConfig(BaseModel):
     burst: int = 1
     queue_timeout_s: float = 2.0
     overflow: Literal["auto", "queue", "reject"] = "auto"  # auto: queue for always_strong/load_aware
+    # Deadline test's wait estimate. "refill": partial tokens, queue and busy slots count.
+    # "binary": the paper's 0-or-full-refill-interval estimate (reproduces PSBD 2026).
+    wait_model: Literal["refill", "binary"] = "refill"
 
 
 class SchedulerConfig(BaseModel):

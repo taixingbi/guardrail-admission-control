@@ -68,7 +68,7 @@ ignored unless `allow_client_q: true` (meant for replay and testing, never for p
   to at least one whole slot.
 - `budget`: `bg_rps` (token bucket; `null` = no rate cap), `inflight`, `queue_max`,
   `burst`, `queue_timeout_s`, `overflow` (`auto` queues for always_strong/load_aware,
-  else rejects).
+  else rejects), `wait_model` (see below).
 - `scheduler`: `use_deadline`, `use_early_reject`, `t_strong_ms`, `t_llm_ms`, `use_tenant`.
   These are the E6 ablation switches.
 - `scorer`, `guard`, `llm`: `{type: <name or module:Class>, ...params}`. Set `llm: null`
@@ -141,7 +141,28 @@ numbers. New experiments should drive `GuardrailGateway` and write to a new
 `results/<name>/`. Do not change `scheduler.py` or `limiter.py` behaviour without
 re-checking that the paper tables still rebuild.
 
-Known limiter caveat (from FREEZE.md): `estimated_wait_ms` is binary (0, or one full
-refill interval), so the deadline test reduces to "is a token available". Fixing it is a
-good first platform improvement, but it changes scheduling, so new results must not be
-mixed with the paper's.
+### Wait estimate (`budget.wait_model`)
+
+The deadline test rejects a request early when
+`est_wait + t_strong_ms + t_llm_ms > slo_ms - elapsed`. The scheduler asks
+`StrongLimiter.estimated_wait_ms` for `est_wait`.
+
+- `refill` (platform default): the time until the earliest bucket the tenant may draw
+  from (its own reservation, the shared pool, or the reservation of a tenant that never
+  showed up) holds a token for this request **after the requests already queued**. Each
+  bucket refills at its own rate, and partially refilled tokens count. If every slot the
+  tenant may use is busy, the estimate is at least `t_strong_ms` per full round of the
+  queue. If no bucket can ever serve the tenant, it is `inf`, which means reject.
+- `binary` (the paper's estimate, still the `StrongLimiter` default): 0 if a token is
+  free now, otherwise one full refill interval (2.5 s at \(B_g = 0.4\)), so the deadline
+  test reduces to "is a token free now". `scripts/run_e*.py` use it, and the paper's
+  numbers depend on it.
+
+The estimate matters most for policies that **queue** for a token (`always_strong`,
+`load_aware`, or `use_early_reject: false`). There, `binary` rejected every request
+that found no token free, and `refill` admits those whose token arrives in time.
+Under `proposed` with early reject, a request that finds no token free is still
+rejected, whatever the estimate says. Only the label changes: under `binary` every
+such reject reads `deadline`. Under `refill` it reads `deadline` only when the
+token really would arrive too late, and `safety_floor` when it would arrive in
+time but the request may not wait for it.

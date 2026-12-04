@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import time
+import math
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
+
+WaitModel = Literal["binary", "refill"]
 
 
 @dataclass
@@ -25,7 +30,23 @@ class StrongLimiter:
         overflow_mode: str = "reject",
         bg_rps: float | None = None,
         burst: int = 1,
+        wait_model: WaitModel = "binary",
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """wait_model: how estimated_wait_ms predicts the wait for a strong check.
+
+        "binary" (default, the PSBD 2026 paper path): 0 if a token is available now,
+        else one full refill interval of the tenant's bucket. Ignores partial
+        tokens, other buckets, the queue and busy slots. Kept so the paper's runs
+        stay reproducible.
+        "refill": time until the earliest bucket the tenant may draw from holds a
+        token for it after the requests already queued, or until a slot frees up,
+        whichever is later. See _refill_wait_ms.
+        """
+        if wait_model not in {"binary", "refill"}:
+            raise ValueError(f"unknown wait_model: {wait_model}")
+        self._wait_model = wait_model
+        self._clock = clock
         self._limit = max(int(inflight_limit), 1)
         self._queue_max = max(int(queue_max), 0)
         mode = str(overflow_mode or "reject").strip().lower()
@@ -40,7 +61,7 @@ class StrongLimiter:
             tid: float(self._burst) if float(frac or 0) > 0 else 0.0
             for tid, frac in dict(reserved_share or {}).items()
         }
-        self._last_refill = time.monotonic()
+        self._last_refill = clock()
         self._inflight = 0
         self._waiting = 0
         self._tenant_waiting: dict[str, int] = defaultdict(int)
@@ -60,7 +81,14 @@ class StrongLimiter:
     def limit(self) -> int:
         return self._limit
 
-    def estimated_wait_ms(self, tenant: str | None = None) -> float:
+    @property
+    def wait_model(self) -> WaitModel:
+        return self._wait_model  # type: ignore[return-value]
+
+    def estimated_wait_ms(self, tenant: str | None = None, *, service_ms: float = 0.0) -> float:
+        """Predicted wait before a strong check can start. service_ms is used by "refill" only."""
+        if self._wait_model == "refill" and tenant:
+            return self._refill_wait_ms(tenant, service_ms)
         if not self._bg_rps:
             return 0.0
         if tenant:
@@ -74,6 +102,42 @@ class StrongLimiter:
             tokens = self._reserved_tokens.get(tenant, 0.0)
             return max(0.0, (1.0 - tokens) / rate) * 1000.0
         return (self._waiting / self._bg_rps) * 1000.0
+
+    def _refill_wait_ms(self, tenant: str, service_ms: float) -> float:
+        """Max of (token wait, slot wait); inf if the tenant can never get a token.
+
+        Token wait: for each bucket the tenant may draw from (its own reservation,
+        the shared pool, and reservations of tenants that never showed up), the time
+        for that bucket to accrue 1 token for this request plus one for each request
+        already queued ahead on it, at that bucket's refill rate. Take the earliest.
+        Partial tokens count, so the wait shrinks as the bucket fills.
+
+        Slot wait: if every slot this tenant may use is busy, one in-flight check
+        must finish (≤ service_ms), plus service_ms per full round of the queue.
+        """
+        token_s = 0.0
+        if self._bg_rps:
+            self._refill()
+            options: list[float] = []
+            share = max(0.0, float(self._reserved_share.get(tenant, 0.0) or 0.0))
+            if share > 0:
+                need = 1.0 + self._tenant_waiting[tenant] - self._reserved_tokens.get(tenant, 0.0)
+                options.append(max(0.0, need) / (self._bg_rps * share))
+            reserved_frac = sum(max(0.0, float(f or 0)) for f in self._reserved_share.values())
+            shared_rate = self._bg_rps * max(0.0, 1.0 - reserved_frac)
+            if shared_rate > 0:
+                # Everyone queued may draw from the shared pool, so all of them are ahead.
+                need = 1.0 + self._waiting - self._shared_tokens
+                options.append(max(0.0, need) / shared_rate)
+            for other, tok in self._reserved_tokens.items():
+                f = max(0.0, float(self._reserved_share.get(other, 0.0) or 0.0))
+                if other != tenant and f > 0 and self._idle(other):
+                    options.append(max(0.0, 1.0 - tok) / (self._bg_rps * f))
+            token_s = min(options) if options else math.inf
+        slot_ms = 0.0
+        if not self._tenant_ok(tenant):
+            slot_ms = max(0.0, service_ms) * (1 + self._waiting // self._limit)
+        return max(token_s * 1000.0, slot_ms)
 
     def strong_available(self, tenant: str) -> bool:
         self._present.add(tenant)
@@ -98,7 +162,7 @@ class StrongLimiter:
     def _refill(self) -> None:
         if self._bg_rps is None:
             return
-        now = time.monotonic()
+        now = self._clock()
         dt = now - self._last_refill
         self._last_refill = now
         reserved_frac = sum(max(0.0, float(f or 0)) for f in self._reserved_share.values())
