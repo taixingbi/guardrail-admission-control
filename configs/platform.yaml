@@ -25,6 +25,7 @@ scheduler:
   use_early_reject: true
   t_strong_ms: 215                      # measured ApplyGuardrail service time (E0b)
   t_llm_ms: 0                           # tenant SLOs cover admission, not generation
+  queue_if_fits: false                  # true: proposed waits for B_g when the wait fits the SLO
 
 scorer:
   type: minilm_remote                   # needs FUNCTION_URL (+ INFERENCE_API_KEY)

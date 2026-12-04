@@ -256,3 +256,56 @@ def test_platform_deadline_uses_refill_estimate():
 
 def test_platform_defaults_to_refill_wait_model():
     assert GuardrailGateway(cfg()).limiter.wait_model == "refill"
+
+
+def test_queue_if_fits_config_rules():
+    c = cfg(scheduler={"queue_if_fits": True})
+    assert c.overflow_mode() == "queue"
+    assert cfg().overflow_mode() == "reject"
+    with pytest.raises(ValueError, match="needs a queue"):
+        cfg(scheduler={"queue_if_fits": True}, budget={"overflow": "reject"})
+    with pytest.raises(ValueError, match="use_deadline"):
+        cfg(scheduler={"queue_if_fits": True, "use_deadline": False})
+
+
+def _drained_gateway(queue_if_fits: bool, bg_rps: float) -> GuardrailGateway:
+    """Proposed, tenant A, shared token just spent; refills in real time."""
+    c = cfg(
+        scheduler={"queue_if_fits": queue_if_fits},
+        budget={"bg_rps": bg_rps, "inflight": 4, "wait_model": "refill"},
+    )
+    gw = GuardrailGateway(c, scorer=Fixed(0.9))
+    gw.limiter.strong_available("B")  # B is present: A may not steal its reservation
+
+    async def take():
+        assert (await gw.limiter.acquire("A")).ok
+        await gw.limiter.release("A")
+
+    asyncio.run(take())
+    return gw
+
+
+def test_queue_if_fits_end_to_end_waits_for_token():
+    # Shared pool refills at 20 * 0.6 = 12 tokens/s, so a token is ~83 ms away: fits 600 ms.
+    r = run(_drained_gateway(True, 20.0), "hello", tenant_id="A")
+    assert (r.route, r.reason, r.guard_action) == ("strong", "queue_fits", "allow")
+    assert r.admitted_to_llm and r.timings_ms["strong"] >= 50
+
+
+def test_without_queue_if_fits_same_load_is_rejected():
+    r = run(_drained_gateway(False, 20.0), "hello", tenant_id="A")
+    assert (r.route, r.reason) == ("reject", "safety_floor")
+
+
+def test_queue_if_fits_blocked_text_still_rejected():
+    r = run(_drained_gateway(True, 20.0), "bomb", tenant_id="A")
+    assert (r.route, r.reason, r.guard_action) == ("reject", "guardrail_block", "block")
+
+
+def test_queue_fits_timeout_is_bounded_by_slo_slack():
+    gw = GuardrailGateway(cfg(scheduler={"queue_if_fits": True}))
+    a = gw.resolve_tenant("A")  # slo 600, t_strong 215
+    fits = gw.schedule(0.9, a, 0.0).model_copy(update={"reason": "queue_fits"})
+    assert gw.queue_timeout_s(fits, a, elapsed_ms=85.0) == pytest.approx(0.3)
+    other = fits.model_copy(update={"reason": "strong_available"})
+    assert gw.queue_timeout_s(other, a, elapsed_ms=85.0) == 2.0

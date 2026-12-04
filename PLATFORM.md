@@ -69,8 +69,8 @@ ignored unless `allow_client_q: true` (meant for replay and testing, never for p
 - `budget`: `bg_rps` (token bucket; `null` = no rate cap), `inflight`, `queue_max`,
   `burst`, `queue_timeout_s`, `overflow` (`auto` queues for always_strong/load_aware,
   else rejects), `wait_model` (see below).
-- `scheduler`: `use_deadline`, `use_early_reject`, `t_strong_ms`, `t_llm_ms`, `use_tenant`.
-  These are the E6 ablation switches.
+- `scheduler`: `use_deadline`, `use_early_reject`, `t_strong_ms`, `t_llm_ms`, `use_tenant`
+  (the E6 ablation switches) and `queue_if_fits` (below).
 - `scorer`, `guard`, `llm`: `{type: <name or module:Class>, ...params}`. Set `llm: null`
   for decision-only mode (the gateway returns the route and the caller runs the model).
 
@@ -161,8 +161,31 @@ The deadline test rejects a request early when
 The estimate matters most for policies that **queue** for a token (`always_strong`,
 `load_aware`, or `use_early_reject: false`). There, `binary` rejected every request
 that found no token free, and `refill` admits those whose token arrives in time.
-Under `proposed` with early reject, a request that finds no token free is still
-rejected, whatever the estimate says. Only the label changes: under `binary` every
-such reject reads `deadline`. Under `refill` it reads `deadline` only when the
-token really would arrive too late, and `safety_floor` when it would arrive in
-time but the request may not wait for it.
+Under `proposed` with early reject, a request that finds no token free is rejected
+by default, whatever the estimate says. Only the label changes: `deadline` when the
+token really would arrive too late, `safety_floor` when it would arrive in time but
+the request may not wait for it. Turn on `queue_if_fits` to let it wait.
+
+### Queue if it fits (`scheduler.queue_if_fits`, default off)
+
+With it on, a request that needs a strong check and finds no capacity free is
+handled like this:
+
+| estimated wait + `t_strong_ms` + `t_llm_ms` | outcome |
+| --- | --- |
+| > SLO time left | `reject` / `deadline` (as before) |
+| ≤ SLO time left | `strong` / `queue_fits`: it waits for a token, then runs the strong check |
+
+- A queued request waits at most the SLO slack (`slo_ms − elapsed − t_strong_ms − t_llm_ms`),
+  capped by `budget.queue_timeout_s`. If that runs out, it is rejected with
+  `queue_timeout`. It is still fail-closed and never bypassed.
+- `budget.overflow: auto` switches to `queue` when this is on. An explicit
+  `overflow: reject` is a config error, as is turning off `use_deadline` or
+  `use_early_reject` (without the deadline test there is nothing to say the wait fits).
+- Use it with `wait_model: refill`. Under `binary` the estimate is 2.5 s whenever no
+  token is free, so almost nothing fits.
+- It changes nothing for requests below τ, nor for `always_strong` / `load_aware`,
+  which already queue.
+
+Off by default: the paper's `proposed` rejects instead of waiting, and
+`SchedulerInputs.queue_if_fits` defaults to `False`, so `replay_exec` is unchanged.

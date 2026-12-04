@@ -20,6 +20,9 @@ class SchedulerInputs:
     t_llm_ms: float = 200.0
     elapsed_ms: float = 0.0
     global_tau: float = 0.5
+    # Opt-in (platform): when no strong capacity is free but the deadline test says the
+    # wait fits the SLO, queue for the strong check instead of rejecting. Off for the paper.
+    queue_if_fits: bool = False
 
 
 def _risk_tau(inp: SchedulerInputs) -> float:
@@ -95,6 +98,18 @@ def decide(inp: SchedulerInputs) -> ScheduleDecision:
         return ScheduleDecision(
             route="strong",
             reason="queue_anyway",
+            need_strong=True,
+            policy_required=True,
+            q=inp.q,
+            risk_required=risk_req,
+        )
+
+    if inp.queue_if_fits and inp.use_deadline:
+        # Reached only with use_early_reject on, so the deadline test above has
+        # already passed: the estimated wait + service fits the remaining SLO.
+        return ScheduleDecision(
+            route="strong",
+            reason="queue_fits",
             need_strong=True,
             policy_required=True,
             q=inp.q,

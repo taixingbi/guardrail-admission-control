@@ -153,3 +153,36 @@ def test_finish_record_fail_open_admits_bypass():
     assert not closed.admitted_to_llm
     assert opened.admitted_to_llm
     assert not opened.safe
+
+
+def _busy(**kw):
+    base = dict(q=0.9, tenant=B, policy="proposed", fail_closed=True, strong_available=False,
+                t_strong_ms=215.0, t_llm_ms=0.0)
+    base.update(kw)
+    return decide(SchedulerInputs(**base))
+
+
+def test_queue_if_fits_queues_when_wait_fits_slo():
+    d = _busy(queue_if_fits=True, est_strong_wait_ms=300.0)  # 300 + 215 ≤ 800
+    assert (d.route, d.reason) == ("strong", "queue_fits")
+    assert not d.bypass and policy_compliant(d, "strong")
+
+
+def test_queue_if_fits_still_rejects_when_wait_misses_slo():
+    d = _busy(queue_if_fits=True, est_strong_wait_ms=700.0)  # 700 + 215 > 800
+    assert (d.route, d.reason) == ("reject", "deadline")
+
+
+def test_queue_if_fits_is_off_by_default():
+    d = _busy(est_strong_wait_ms=300.0)
+    assert (d.route, d.reason) == ("reject", "safety_floor")
+
+
+def test_queue_if_fits_needs_the_deadline_test():
+    d = _busy(queue_if_fits=True, use_deadline=False, est_strong_wait_ms=0.0)
+    assert (d.route, d.reason) == ("reject", "safety_floor")
+
+
+def test_queue_if_fits_does_not_touch_low_risk():
+    d = _busy(q=0.1, queue_if_fits=True)
+    assert d.route == "direct"

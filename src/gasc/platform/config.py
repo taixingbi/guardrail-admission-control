@@ -39,6 +39,9 @@ class SchedulerConfig(BaseModel):
     use_early_reject: bool = True
     t_strong_ms: float = 215.0  # expected strong-check service time
     t_llm_ms: float = 0.0  # add if tenant SLOs include generation time
+    # When strong capacity is busy but the estimated wait fits the SLO, queue instead of
+    # rejecting (affects proposed / risk-gated policies). Needs use_deadline and a queue.
+    queue_if_fits: bool = False
 
 
 class PlatformConfig(BaseModel):
@@ -89,6 +92,11 @@ class PlatformConfig(BaseModel):
                 f"reservations take {reserved_slots} of {self.budget.inflight} strong slots; "
                 f"tenants {unreserved} would never get a strong check. Raise budget.inflight."
             )
+        if self.scheduler.queue_if_fits:
+            if not (self.scheduler.use_deadline and self.scheduler.use_early_reject):
+                raise ValueError("scheduler.queue_if_fits needs use_deadline and use_early_reject")
+            if self.budget.overflow == "reject":
+                raise ValueError("scheduler.queue_if_fits needs a queue: set budget.overflow to auto or queue")
         if self.default_tenant is not None and self.default_tenant not in ids:
             raise ValueError(f"default_tenant {self.default_tenant!r} is not a configured tenant")
         return self
@@ -104,6 +112,8 @@ class PlatformConfig(BaseModel):
     def overflow_mode(self) -> str:
         if self.budget.overflow != "auto":
             return self.budget.overflow
+        if self.scheduler.queue_if_fits:
+            return "queue"
         return "queue" if self.policy in {"always_strong", "load_aware"} else "reject"
 
 

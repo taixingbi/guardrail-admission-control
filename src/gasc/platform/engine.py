@@ -141,13 +141,34 @@ class GuardrailGateway:
                 t_llm_ms=s.t_llm_ms,
                 elapsed_ms=elapsed_ms,
                 global_tau=cfg.default_tau,
+                queue_if_fits=s.queue_if_fits,
             )
         )
 
+    def queue_timeout_s(self, decision: ScheduleDecision, tenant: TenantPolicy, elapsed_ms: float) -> float:
+        """How long a strong request may wait for capacity.
+
+        A queue_fits request was admitted only because its wait fits the SLO, so it
+        waits no longer than the SLO slack left after service time. Others use the
+        configured queue_timeout_s.
+        """
+        cap = self.config.budget.queue_timeout_s
+        if decision.reason != "queue_fits":
+            return cap
+        s = self.config.scheduler
+        slack_ms = tenant.slo_ms - elapsed_ms - s.t_strong_ms - s.t_llm_ms
+        return max(0.001, min(cap, slack_ms / 1000.0))
+
     async def strong_check(
-        self, text: str, tenant: TenantPolicy, decision: ScheduleDecision
+        self,
+        text: str,
+        tenant: TenantPolicy,
+        decision: ScheduleDecision,
+        timeout_s: float | None = None,
     ) -> tuple[Route, ScheduleDecision, GuardVerdict | None]:
-        got = await self.limiter.acquire(tenant.tenant_id, timeout_s=self.config.budget.queue_timeout_s)
+        if timeout_s is None:
+            timeout_s = self.config.budget.queue_timeout_s
+        got = await self.limiter.acquire(tenant.tenant_id, timeout_s=timeout_s)
         if not got.ok:
             return self._no_check(decision, got.reason, None)
         try:
@@ -188,12 +209,14 @@ class GuardrailGateway:
         if score_error:
             meta["score_error"] = score_error
 
-        decision = self.schedule(risk.q, tenant, elapsed_ms=_ms(t0))
+        elapsed = _ms(t0)
+        decision = self.schedule(risk.q, tenant, elapsed_ms=elapsed)
         route: Route = decision.route
         verdict: GuardVerdict | None = None
         if route == "strong":
             t = time.perf_counter()
-            route, decision, verdict = await self.strong_check(req.text, tenant, decision)
+            timeout_s = self.queue_timeout_s(decision, tenant, elapsed)
+            route, decision, verdict = await self.strong_check(req.text, tenant, decision, timeout_s)
             timings["strong"] = _ms(t)
             if verdict is not None and verdict.error:
                 meta["guard_error"] = verdict.error
